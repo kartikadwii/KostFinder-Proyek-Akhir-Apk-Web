@@ -6,3 +6,4 @@ joblib
 plotly
 pydeck
 playwright
+openpyxl

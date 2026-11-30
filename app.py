@@ -4,6 +4,7 @@ import pandas as pd
 import plotly.express as px
 import pydeck as pdk
 import streamlit as st
+from laporan_excel import buat_laporan_excel
 
 st.set_page_config(
     page_title="KosFinder Yogyakarta - Pencarian & Analisis Kos Cerdas",
@@ -57,7 +58,7 @@ else:
     df["segmen_kos"] = "Umum"
 
 # =============================================================================
-# SIDEBAR FILTER PENCARIAN KOS
+# SIDEBAR FILTER PENCARIAN KOS & EKSPOR LAPORAN EXCEL
 # =============================================================================
 st.sidebar.header("🔍 Filter Pencarian Kos")
 
@@ -92,6 +93,16 @@ st.sidebar.markdown("**Filter Fasilitas Wajib:**")
 wajib_wifi = st.sidebar.checkbox("WiFi", value=False)
 wajib_ac = st.sidebar.checkbox("AC", value=False)
 wajib_km_dalam = st.sidebar.checkbox("Kamar Mandi Dalam", value=False)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("📑 Ekspor Laporan")
+st.sidebar.download_button(
+    label="📥 Unduh Laporan Lengkap (Excel)",
+    data=buat_laporan_excel(df),
+    file_name="Laporan_KosFinder_Yogyakarta.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    use_container_width=True
+)
 
 # Terapkan semua filter
 df_filtered = df[
@@ -212,10 +223,22 @@ with col_chart:
 # REKOMENDASI TOP KOS & TABEL DATA LENGKAP
 # =============================================================================
 st.subheader("🏆 Rekomendasi Kos Terbaik Sesuai Filter")
-urut_berdasarkan = st.selectbox(
-    "Urutkan Daftar Berdasarkan:",
-    ["Rating Tertinggi", "Harga Termurah", "Harga Termahal", "Kamar Tersedia Terbanyak"]
-)
+
+col_urut, col_unduh = st.columns([2.5, 1])
+with col_urut:
+    urut_berdasarkan = st.selectbox(
+        "Urutkan Daftar Berdasarkan:",
+        ["Rating Tertinggi", "Harga Termurah", "Harga Termahal", "Kamar Tersedia Terbanyak"]
+    )
+with col_unduh:
+    st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
+    st.download_button(
+        label="📥 Unduh Hasil Filter (Excel)",
+        data=buat_laporan_excel(df_filtered),
+        file_name="Laporan_Filter_KosFinder.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True
+    )
 
 if urut_berdasarkan == "Rating Tertinggi":
     df_sorted = df_filtered.sort_values(by=["rating", "harga_bulanan"], ascending=[False, True])

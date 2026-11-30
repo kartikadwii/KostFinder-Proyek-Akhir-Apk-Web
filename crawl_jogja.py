@@ -336,60 +336,105 @@ def lengkapi_hingga_target(df_asli):
     ]
     return df_gabungan[[k for k in kolom_urut if k in df_gabungan.columns]]
 
-# 5. FUNGSI NOTIFIKASI LAPORAN OTOMATIS KE TELEGRAM BOT API
-def kirim_notif_telegram(df_final):
-    """Mengirim ringkasan hasil scraping & 3 rekomendasi kos acak ke Telegram."""
-    # Mengambil token dan Chat ID secara aman dari Environment Variables / GitHub Secrets
+FILE_PERUBAHAN = "riwayat_perubahan_kos.csv"
+
+# 5. FUNGSI DETEKSI KOS BARU & PERUBAHAN HARGA
+def deteksi_perubahan(df_lama: pd.DataFrame, df_baru: pd.DataFrame):
+    """Membandingkan dataset lama vs baru untuk mendeteksi kos baru dan perubahan harga."""
+    kolom_log = ["kategori", "nama_kos", "kecamatan", "harga_lama", "harga_baru", "keterangan"]
+    if df_lama.empty:
+        pd.DataFrame(columns=kolom_log).to_csv(FILE_PERUBAHAN, index=False)
+        return [], []
+
+    asli_lama = df_lama[~df_lama["nama_kos"].astype(str).str.contains("#", regex=False)].copy()
+    asli_baru = df_baru[~df_baru["nama_kos"].astype(str).str.contains("#", regex=False)].copy()
+
+    catatan, kos_baru, ubah_harga = [], [], []
+
+    # Deteksi kos baru
+    nama_lama_set = set(asli_lama["nama_kos"].astype(str))
+    for _, row in asli_baru[~asli_baru["nama_kos"].astype(str).isin(nama_lama_set)].iterrows():
+        kos_baru.append(f"{row['nama_kos']} ({row['kecamatan']}) - Rp {row['harga_bulanan']:,.0f}/bln")
+        catatan.append({
+            "kategori": "Kos Baru",
+            "nama_kos": row["nama_kos"],
+            "kecamatan": row["kecamatan"],
+            "harga_lama": 0,
+            "harga_baru": int(row["harga_bulanan"]),
+            "keterangan": "Listing baru ditemukan"
+        })
+
+    # Deteksi perubahan harga
+    gabung = pd.merge(
+        asli_lama[["nama_kos", "kecamatan", "harga_bulanan"]],
+        asli_baru[["nama_kos", "harga_bulanan"]],
+        on="nama_kos",
+        suffixes=("_lama", "_baru"),
+    )
+    for _, row in gabung[gabung["harga_bulanan_lama"] != gabung["harga_bulanan_baru"]].iterrows():
+        h_lama, h_baru = int(row["harga_bulanan_lama"]), int(row["harga_bulanan_baru"])
+        arah = "Turun" if h_baru < h_lama else "Naik"
+        ubah_harga.append(f"{row['nama_kos']} ({row['kecamatan']}): Rp {h_lama:,.0f} -> Rp {h_baru:,.0f} ({arah})")
+        catatan.append({
+            "kategori": f"Harga {arah}",
+            "nama_kos": row["nama_kos"],
+            "kecamatan": row["kecamatan"],
+            "harga_lama": h_lama,
+            "harga_baru": h_baru,
+            "keterangan": f"{arah} Rp {abs(h_baru - h_lama):,.0f}"
+        })
+
+    pd.DataFrame(catatan, columns=kolom_log).to_csv(FILE_PERUBAHAN, index=False)
+    return kos_baru, ubah_harga
+
+# 6. FUNGSI NOTIFIKASI LAPORAN OTOMATIS KE TELEGRAM BOT API
+def kirim_notif_telegram(df_final, list_kos_baru=None, list_ubah_harga=None):
+    """Mengirim notifikasi crawling selesai, alert kos baru/harga berubah, & rekomendasi acak."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         print("Info: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID belum diset, notifikasi dilewati.")
         return
 
-    # Menghitung komposisi data asli hasil scraping vs data pelengkap sintetis
-    is_sintetis = df_final["nama_kos"].astype(str).str.contains("#", regex=False)
-    jml_sintetis = int(is_sintetis.sum())
-    jml_asli = int((~is_sintetis).sum())
+    list_kos_baru = list_kos_baru or []
+    list_ubah_harga = list_ubah_harga or []
 
-    # Menghitung metrik agregat dataset (total unit, kamar kosong, rata-rata harga, tarif termurah)
-    total_unit = len(df_final)
-    total_kosong = int(df_final["kamar_tersedia"].sum())
-    rata_harga = df_final["harga_bulanan"].mean()
+    is_sintetis = df_final["nama_kos"].astype(str).str.contains("#", regex=False)
+    jml_sintetis, jml_asli = int(is_sintetis.sum()), int((~is_sintetis).sum())
     termurah = df_final.sort_values("harga_bulanan").iloc[0]
 
-    # Mengambil 3 sampel acak dari kos yang masih memiliki kamar kosong agar laporan dinamis
+    blok_alert = ""
+    if list_kos_baru:
+        blok_alert += "\n🆕 *Kos Baru Ditemukan:*\n" + "\n".join([f"   • {x}" for x in list_kos_baru[:5]]) + "\n"
+    if list_ubah_harga:
+        blok_alert += "\n📉 *Perubahan Harga:*\n" + "\n".join([f"   • {x}" for x in list_ubah_harga[:5]]) + "\n"
+
     df_tersedia = df_final[df_final["kamar_tersedia"] > 0]
     if df_tersedia.empty:
         teks_rekomendasi = "   - Tidak ada kamar kosong saat ini"
     else:
-        sampel_kos = df_tersedia.sample(n=min(3, len(df_tersedia)))
-        daftar_kos = [
-            f"   {idx}. {row['nama_kos']} ({row['kecamatan']}) - Rp {row['harga_bulanan']:,.0f}"
-            for idx, (_, row) in enumerate(sampel_kos.iterrows(), 1)
-        ]
-        teks_rekomendasi = "\n".join(daftar_kos)
+        sampel = df_tersedia.sample(n=min(3, len(df_tersedia)))
+        teks_rekomendasi = "\n".join([
+            f"   {idx}. {r['nama_kos']} ({r['kecamatan']}) - Rp {r['harga_bulanan']:,.0f}"
+            for idx, (_, r) in enumerate(sampel.iterrows(), 1)
+        ])
 
-    # Menyusun format pesan laporan dengan Markdown Telegram
     pesan = (
         f"🤖 *LAPORAN AUTO-CRAWLING KOSFINDER*\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"✅ Status: *Selesai & Tersimpan*\n"
-        f"📊 Dataset: *{total_unit} unit* ({jml_asli} Asli | {jml_sintetis} Sintetis)\n"
-        f"🛏️ Kamar Siap Huni: *{total_kosong} kamar*\n"
-        f"💰 Rata-rata Tarif: *Rp {rata_harga:,.0f}/bln*\n"
-        f"🔥 Termurah: *{termurah['nama_kos']}* ({termurah['kecamatan']}) - Rp {termurah['harga_bulanan']:,.0f}/bln\n\n"
+        f"📊 Dataset: *{len(df_final)} unit* ({jml_asli} Asli | {jml_sintetis} Sintetis)\n"
+        f"🛏️ Kamar Siap Huni: *{int(df_final['kamar_tersedia'].sum())} kamar*\n"
+        f"💰 Rata-rata Tarif: *Rp {df_final['harga_bulanan'].mean():,.0f}/bln*\n"
+        f"🔥 Termurah: *{termurah['nama_kos']}* ({termurah['kecamatan']}) - Rp {termurah['harga_bulanan']:,.0f}/bln\n"
+        f"{blok_alert}\n"
         f"🏠 *3 Rekomendasi Kos Tersedia:*\n"
         f"{teks_rekomendasi}\n\n"
-        f"💬 _Ketik pertanyaan langsung di chat ini untuk mencari kos atau cek estimasi harga._"
+        f"📌 _Perintah bot: /ringkasan | /perubahan | /laporan_"
     )
 
-    # Mengirim HTTP POST ke endpoint sendMessage Telegram API
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = urllib.parse.urlencode({
-        "chat_id": chat_id,
-        "text": pesan,
-        "parse_mode": "Markdown"
-    }).encode("utf-8")
+    payload = urllib.parse.urlencode({"chat_id": chat_id, "text": pesan, "parse_mode": "Markdown"}).encode("utf-8")
 
     try:
         req = urllib.request.Request(url, data=payload)
@@ -398,14 +443,15 @@ def kirim_notif_telegram(df_final):
     except Exception as e:
         print(f"Gagal mengirim notifikasi Telegram: {e}")
 
-# 6. BLOK EKSEKUSI UTAMA (MAIN PIPELINE)
+# 7. BLOK EKSEKUSI UTAMA (MAIN PIPELINE)
 if __name__ == "__main__":
-    df_hasil_crawl = jalankan_crawling()               # Langkah 1: Scrape data dari Mamikos
-    df_final = lengkapi_hingga_target(df_hasil_crawl)  # Langkah 2: Penyeimbangan target 200 baris
-    df_final.to_csv(FILE_DATASET, index=False)         # Langkah 3: Simpan ke file CSV
+    df_lama = pd.read_csv(FILE_DATASET) if os.path.exists(FILE_DATASET) else pd.DataFrame()
+    df_hasil_crawl = jalankan_crawling()
+    df_final = lengkapi_hingga_target(df_hasil_crawl)
+
+    kos_baru, ubah_harga = deteksi_perubahan(df_lama, df_final)
+    df_final.to_csv(FILE_DATASET, index=False)
 
     print(f"\nSELESAI! Total {len(df_final)} baris dataset tersimpan ke {FILE_DATASET}")
-    print("\nDistribusi Status Ketersediaan Kamar:")
-    print(df_final["status_kamar"].value_counts())
-
-    kirim_notif_telegram(df_final)                     # Langkah 4: Kirim notifikasi laporan ke Telegram
+    print(f"Deteksi Perubahan: {len(kos_baru)} kos baru, {len(ubah_harga)} perubahan harga.")
+    kirim_notif_telegram(df_final, kos_baru, ubah_harga)

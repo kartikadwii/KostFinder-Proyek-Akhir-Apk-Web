@@ -3,19 +3,22 @@ import re
 import ssl
 import time
 import json
+import uuid
 import urllib.request
 import urllib.parse
+from datetime import datetime
 from difflib import SequenceMatcher
 import joblib
 import pandas as pd
+from laporan_excel import buat_laporan_excel
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 FILE_INTENT = "intent_asisten_kos.csv"
 FILE_DATASET = "dataset_kos_yogyakarta.csv"
+FILE_PERUBAHAN = "riwayat_perubahan_kos.csv"
 PATH_REGRESI = os.path.join("models", "model_harga_regresi.pkl")
 THRESHOLD = 0.45
 
-# Konteks SSL untuk melewati blokir sertifikat antivirus / jaringan lokal
 SSL_CTX = ssl._create_unverified_context()
 
 DAFTAR_KEMANTREN = [
@@ -73,10 +76,7 @@ def ekstrak_kemantren(teks: str):
 def ekstrak_rentang_harga(teks: str):
     t = teks.lower().replace(",", ".")
     matches = re.findall(r"(\d+(?:\.\d+)?)\s*(jt|juta|rb|ribu|k)\b", t)
-    nilai = []
-    for angka_str, satuan in matches:
-        angka = float(angka_str)
-        nilai.append(angka * 1_000_000 if satuan in ("jt", "juta") else angka * 1_000)
+    nilai = [float(a) * (1_000_000 if s in ("jt", "juta") else 1_000) for a, s in matches]
     if len(nilai) >= 2:
         return min(nilai[0], nilai[1]), max(nilai[0], nilai[1])
     elif len(nilai) == 1:
@@ -85,14 +85,46 @@ def ekstrak_rentang_harga(teks: str):
 
 
 def jawab_pesan(pesan: str, df_intent: pd.DataFrame, df_kos: pd.DataFrame, model_reg) -> str:
-    if pesan.strip().lower() in ("/start", "/help"):
+    cmd = pesan.strip().lower()
+    if cmd in ("/start", "/help"):
         return (
             "Halo! Saya *Bot Telegram KosFinder Yogyakarta* 🤖🏠\n\n"
-            "Contoh pertanyaan yang bisa kamu kirim:\n"
+            "*Perintah Ringkasan & Laporan:*\n"
+            "• `/ringkasan` — Ringkasan statistik data kos\n"
+            "• `/perubahan` — Daftar kos baru & perubahan harga\n"
+            "• `/laporan` — Unduh laporan analisis Excel (.xlsx)\n\n"
+            "*Contoh Pencarian Bebas:*\n"
             "• _Apakah ada kos kosong di Gondokusuman?_\n"
             "• _Rekomendasi kos harga 500 ribu sampai 1 juta_\n"
             "• _Prediksi harga kos AC dan WiFi di Umbulharjo_"
         )
+
+    if cmd == "/ringkasan":
+        is_sintetis = df_kos["nama_kos"].astype(str).str.contains("#", regex=False)
+        termurah = df_kos.sort_values("harga_bulanan").iloc[0]
+        return (
+            f"📊 *RINGKASAN DATA KOSFINDER*\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• Total Unit: *{len(df_kos)} kos* ({int((~is_sintetis).sum())} Asli | {int(is_sintetis.sum())} Sintetis)\n"
+            f"• Kamar Siap Huni: *{int(df_kos['kamar_tersedia'].sum())} kamar*\n"
+            f"• Rata-rata Harga: *Rp {df_kos['harga_bulanan'].mean():,.0f}/bln*\n"
+            f"• Termurah: *{termurah['nama_kos']}* ({termurah['kecamatan']}) - Rp {termurah['harga_bulanan']:,.0f}\n\n"
+            f"Ketik `/laporan` untuk mendapatkan file Excel lengkap."
+        )
+
+    if cmd == "/perubahan":
+        if not os.path.exists(FILE_PERUBAHAN):
+            return "Belum ada log perubahan kos baru atau perubahan harga."
+        df_ubah = pd.read_csv(FILE_PERUBAHAN)
+        if df_ubah.empty:
+            return "✅ Tidak ditemukan kos baru maupun perubahan harga pada crawling terakhir."
+        baris = ["🔔 *KOS BARU & PERUBAHAN HARGA TERBARU:*\n"]
+        for i, r in enumerate(df_ubah.head(10).itertuples(), 1):
+            if r.kategori == "Kos Baru":
+                baris.append(f"{i}. 🆕 *{r.nama_kos}* ({r.kecamatan}) — Rp {r.harga_baru:,.0f}/bln")
+            else:
+                baris.append(f"{i}. 💱 *{r.nama_kos}* ({r.kecamatan}): Rp {r.harga_lama:,.0f} → Rp {r.harga_baru:,.0f}")
+        return "\n".join(baris)
 
     tokens_pesan = preprocess(pesan)
     kec = ekstrak_kemantren(pesan)
@@ -147,10 +179,7 @@ def jawab_pesan(pesan: str, df_intent: pd.DataFrame, df_kos: pd.DataFrame, model
             "ada_wifi": ada_wifi,
         }])
         harga_est = max(450000, round(float(model_reg.predict(data_uji)[0]) / 25000) * 25000)
-        return (
-            f"💰 *Estimasi Harga Sewa Kos:*\n"
-            f"Tarif wajar sekitar *Rp {harga_est:,.0f} / bulan* (Kemantren {kec or 'Gondokusuman'})."
-        )
+        return f"💰 *Estimasi Harga Sewa Kos:*\nTarif wajar sekitar *Rp {harga_est:,.0f} / bulan* (Kemantren {kec or 'Gondokusuman'})."
 
     if sub.empty:
         return "Maaf, belum ditemukan kos yang cocok dengan kriteria tersebut."
@@ -167,15 +196,38 @@ def jawab_pesan(pesan: str, df_intent: pd.DataFrame, df_kos: pd.DataFrame, model
 
 def kirim_pesan(chat_id: int, teks: str):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    data = urllib.parse.urlencode({
-        "chat_id": chat_id,
-        "text": teks,
-        "parse_mode": "Markdown"
-    }).encode("utf-8")
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": teks, "parse_mode": "Markdown"}).encode("utf-8")
     try:
         urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=15, context=SSL_CTX)
     except Exception as e:
         print(f"Error kirim balasan: {e}")
+
+
+def kirim_dokumen_excel(chat_id: int, df_kos: pd.DataFrame):
+    file_bytes = buat_laporan_excel(df_kos)
+    nama_file = f"Laporan_KosFinder_{datetime.now().strftime('%Y%m%d')}.xlsx"
+    boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
+
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="caption"\r\n\r\n'
+        f"📑 Laporan Excel KosFinder (Data Kos, Statistik Harga, Ringkasan Analisis)\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="document"; filename="{nama_file}"\r\n'
+        f"Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+    ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TOKEN}/sendDocument",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=25, context=SSL_CTX)
+    except Exception as e:
+        kirim_pesan(chat_id, f"Gagal mengirim laporan Excel: {e}")
 
 
 def jalankan_bot():
@@ -183,7 +235,6 @@ def jalankan_bot():
         raise ValueError("Environment variable TELEGRAM_BOT_TOKEN belum diatur!")
 
     df_intent = pd.read_csv(FILE_INTENT)
-    df_kos = pd.read_csv(FILE_DATASET)
     model_reg = joblib.load(PATH_REGRESI) if os.path.exists(PATH_REGRESI) else None
 
     print("🤖 Bot Telegram KosFinder aktif dan mendengarkan pesan... (Tekan Ctrl+C untuk berhenti)")
@@ -199,8 +250,12 @@ def jalankan_bot():
                 teks = msg.get("text")
                 if chat_id and teks:
                     print(f"[Pesan masuk dari {chat_id}]: {teks}")
-                    balasan = jawab_pesan(teks, df_intent, df_kos, model_reg)
-                    kirim_pesan(chat_id, balasan)
+                    df_kos = pd.read_csv(FILE_DATASET)
+                    if teks.strip().lower() == "/laporan":
+                        kirim_pesan(chat_id, "⏳ Sedang membuat file laporan Excel...")
+                        kirim_dokumen_excel(chat_id, df_kos)
+                    else:
+                        kirim_pesan(chat_id, jawab_pesan(teks, df_intent, df_kos, model_reg))
         except Exception as e:
             print(f"Koneksi polling terganggu, mencoba ulang dalam 3 detik... ({e})")
             time.sleep(3)
