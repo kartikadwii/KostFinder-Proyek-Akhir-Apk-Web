@@ -8,13 +8,11 @@ import os
 import re
 import ssl
 
-random.seed(42)
-np.random.seed(42)
-
 FILE_DATASET = "dataset_kos_yogyakarta.csv"
-TARGET_MINIMAL_BARIS = 200
+TARGET_MINIMAL_BARIS = 200  # Target minimal baris dataset agar model ML tetap akurat
 
-# Data lengkap 14 Kemantren resmi Kota Yogyakarta
+# 1. REFERENSI GEOSPASIAL 14 KEMANTREN RESMI KOTA YOGYAKARTA
+# Berisi titik koordinat pusat (latitude, longitude), bobot populasi kos, dan faktor pengali harga wilayah
 KEMANTREAN_DATA = {
     "Gondokusuman": {"coords": (-7.7835, 110.3820), "bobot": 0.16, "faktor_harga": 1.15},
     "Umbulharjo":   {"coords": (-7.8120, 110.3880), "bobot": 0.16, "faktor_harga": 1.05},
@@ -32,6 +30,7 @@ KEMANTREAN_DATA = {
     "Kraton":       {"coords": (-7.8085, 110.3640), "bobot": 0.04, "faktor_harga": 0.93},
 }
 
+# Kamus komponen pembentuk data pelengkap (jika hasil scraping asli kurang dari 200 baris)
 PREFIX_NAMA = [
     "Kost Griya", "Kost Omah", "Kost Wisma", "Kost Ndalem", "Kost Paviliun",
     "Kost Puri", "Kost Graha", "Kost Pondok", "Kost Asri", "Kost Residence",
@@ -39,6 +38,7 @@ PREFIX_NAMA = [
 ]
 SUFFIX_TIPE = ["Tipe A", "Tipe B", "Tipe C", "Standard", "Exclusive", "Deluxe", "Reguler"]
 
+# Paket fasilitas beserta rentang luas kamar (m2) dan rentang tarif dasar (Rupiah/bulan)
 PAKET_FASILITAS = [
     ("Kasur, WiFi, Parkir Motor", (7.5, 9.5), (600000, 950000)),
     ("Kasur, WiFi, K. Mandi Dalam, Parkir Motor", (9.0, 12.0), (950000, 1450000)),
@@ -46,6 +46,7 @@ PAKET_FASILITAS = [
     ("WiFi, AC, K. Mandi Dalam, Kloset Duduk, Kasur, Akses 24 Jam, Parkir Motor", (14.5, 22.0), (2100000, 3400000)),
 ]
 
+# Bank kalimat ulasan untuk analisis sentimen (Positif, Netral, Negatif)
 ULASAN_POSITIF = [
     "Kamar bersih, WiFi kencang stabil buat nugas dan kuliah online, ibu kos ramah banget.",
     "Lokasi sangat strategis di Kota Jogja, dekat halte Trans Jogja, minimarket, dan warung makan murah.",
@@ -72,20 +73,25 @@ ULASAN_NEGATIF = [
     "Air keran kadang kecil saat jam sibuk pagi hari dan respon pengurus agak lambat."
 ]
 
-
+# 2. FUNGSI PARSING & PEMBERSIHAN KARTU PROPERTI DARI DOM HTML
 def parsing_kartu(cards, nama_kec_default, tipe_default):
+    """Mengekstrak informasi terstruktur dari elemen kartu kos hasil render Playwright."""
     hasil = []
     for card in cards:
         teks = card.inner_text()
+        # Filter geografis: buang listing luar Kota Yogyakarta (Sleman, Bantul, Jabodetabek)
         if any(luar in teks for luar in ["Bintaro", "Pondok Aren", "Ciputat", "Depok", "Mlati", "Ngaglik", "Kasihan", "Banguntapan", "Sewon"]):
             continue
 
         baris = [b.strip() for b in teks.split("\n") if b.strip()]
+
+        # Ekstraksi nominal harga sewa bulanan menggunakan Regex
         harga_match = re.search(r"Rp\s?([\d\.]+)", teks)
         harga = int(harga_match.group(1).replace(".", "")) if harga_match else 0
         if harga == 0:
             continue
 
+        # Ekstraksi status ketersediaan & jumlah kamar kosong
         sisa_match = re.search(r"(Sisa\s+\d+\s+kamar)", teks, re.IGNORECASE)
         if "penuh" in teks.lower():
             status_kamar = "Penuh"
@@ -98,12 +104,14 @@ def parsing_kartu(cards, nama_kec_default, tipe_default):
             status_kamar = "Tersedia"
             jumlah_tersedia = random.randint(2, 5)
 
+        # Deteksi nama kemantren dari teks kartu (fallback ke parameter URL)
         kecamatan = nama_kec_default
         for k in KEMANTREAN_DATA.keys():
             if k.lower() in teks.lower():
                 kecamatan = k
                 break
 
+        # Deteksi kategori penghuni kos (Putra / Putri / Campur)
         tipe = tipe_default.capitalize() if tipe_default != "all" else "Campur"
         if "Putra" in teks:
             tipe = "Putra"
@@ -112,12 +120,15 @@ def parsing_kartu(cards, nama_kec_default, tipe_default):
         elif "Campur" in teks:
             tipe = "Campur"
 
+        # Ekstraksi skor rating (skala 3.0 - 5.0)
         rating_match = re.search(r"\b([345]\.\d)\b", teks)
         rating = float(rating_match.group(1)) if rating_match else 4.5
 
+        # Ekstraksi nama kos dan daftar fasilitas utama
         nama_kos = next((b for b in baris if "Kost" in b or "Kos" in b), baris[0] if baris else f"Kos {kecamatan}")
         daftar_fas = [f for f in ["WiFi", "AC", "K. Mandi Dalam", "Kloset Duduk", "Kasur", "Akses 24 Jam", "Parkir Motor"] if f.lower() in teks.lower()]
 
+        # Sebar titik koordinat secara acak di sekitar pusat kemantren agar tidak bertumpuk di peta
         lat_c, lon_c = KEMANTREAN_DATA[kecamatan]["coords"]
         hasil.append({
             "nama_kos": nama_kos,
@@ -135,10 +146,12 @@ def parsing_kartu(cards, nama_kec_default, tipe_default):
         })
     return hasil
 
-
+# 3. FUNGSI UTAMA WEB SCRAPING OTOMATIS (PLAYWRIGHT STEALTH MODE)
 def jalankan_crawling():
+    """Menjalankan browser Chromium headless untuk mengambil data real-time dari Mamikos."""
     if os.path.exists(FILE_DATASET):
         semua_kos = pd.read_csv(FILE_DATASET).to_dict("records")
+        # Pertahankan data asli lama sebagai cadangan, hapus data sintetis lama (#001, dst)
         semua_kos = [row for row in semua_kos if "#" not in str(row.get("nama_kos", ""))]
         print(f"Memuat {len(semua_kos)} data kos asli yang sudah tersimpan...")
     else:
@@ -146,6 +159,7 @@ def jalankan_crawling():
 
     print("\n=== TAHAP 1: CRAWLING OTOMATIS MAMIKOS (HEADLESS + STEALTH MODE) ===")
     with sync_playwright() as p:
+        # Konfigurasi browser headless agar ringan di server GitHub Actions
         browser = p.chromium.launch(
             headless=True,
             args=[
@@ -154,15 +168,18 @@ def jalankan_crawling():
                 "--disable-blink-features=AutomationControlled"
             ]
         )
+        # Penyamaran User-Agent, resolusi layar, dan zona waktu WIB
         context = browser.new_context(
             viewport={"width": 1366, "height": 768},
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             locale="id-ID",
             timezone_id="Asia/Jakarta"
         )
+        # Menghapus jejak navigator.webdriver agar tidak terdeteksi sebagai bot otomatis
         context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         page = context.new_page()
 
+        # Iterasi scraping berdasarkan 14 Kemantren, 3 tipe penghuni, dan urutan harga
         for nama_kec in KEMANTREAN_DATA.keys():
             slug = nama_kec.lower()
             for gender in ["putra", "putri", "campur"]:
@@ -176,6 +193,7 @@ def jalankan_crawling():
                     except Exception:
                         continue
 
+                    # Simulasi scrolling bertahap & klik paginasi hingga halaman ke-4
                     for halaman in range(1, 5):
                         page.mouse.move(350, 450)
                         for _ in range(5):
@@ -186,6 +204,7 @@ def jalankan_crawling():
                         batch = parsing_kartu(cards, nama_kec, gender)
                         semua_kos.extend(batch)
 
+                        # Navigasi ke halaman berikutnya jika tombol pagination tersedia
                         next_num = str(halaman + 1)
                         next_btn = page.locator(f'[class*="pagination"] a:text-is("{next_num}"), [class*="pagination"] button:text-is("{next_num}")').first
                         if next_btn.count() > 0:
@@ -200,9 +219,10 @@ def jalankan_crawling():
 
         browser.close()
 
+    # Pembersihan data hasil crawling & penghapusan duplikat (prioritaskan data terbaru: keep="last")
     df_asli = pd.DataFrame(semua_kos)
     if not df_asli.empty:
-        df_asli = df_asli[df_asli["harga_bulanan"] > 0].drop_duplicates(subset=["nama_kos"]).reset_index(drop=True)
+        df_asli = df_asli[df_asli["harga_bulanan"] > 0].drop_duplicates(subset=["nama_kos"], keep="last").reset_index(drop=True)
 
         if "status_kamar" not in df_asli.columns:
             df_asli["status_kamar"] = "Tersedia"
@@ -214,6 +234,7 @@ def jalankan_crawling():
         else:
             df_asli["kamar_tersedia"] = df_asli["kamar_tersedia"].fillna(2).astype(int)
 
+        # Imputasi estimasi luas kamar berdasarkan kelas harga sewa
         def estimasi_luas(row):
             if pd.notna(row.get("luas_kamar")) and row.get("luas_kamar", 0) > 0:
                 return row["luas_kamar"]
@@ -227,6 +248,7 @@ def jalankan_crawling():
             else:
                 return round(random.uniform(16.0, 24.0), 1)
 
+        # Pemetaan teks ulasan berdasarkan skor rating properti
         def buat_ulasan(row):
             if pd.notna(row.get("ulasan")) and str(row.get("ulasan")).strip() != "":
                 return row["ulasan"]
@@ -244,8 +266,9 @@ def jalankan_crawling():
     print(f"Total data ASLI unik terkumpul: {len(df_asli)} baris.")
     return df_asli
 
-
+# 4. FUNGSI PENYEIMBANGAN DATASET (DATA AUGMENTATION PROPORSIONAL)
 def lengkapi_hingga_target(df_asli):
+    """Melengkapi dataset hingga minimal 200 baris menggunakan distribusi bobot 14 Kemantren."""
     jumlah_tambahan = max(0, TARGET_MINIMAL_BARIS - len(df_asli))
     if jumlah_tambahan == 0:
         print(f"Data asli sudah mencapai >= {TARGET_MINIMAL_BARIS} baris! Tidak perlu tambahan sintetis.")
@@ -262,14 +285,16 @@ def lengkapi_hingga_target(df_asli):
             base_lat, base_lon = info_kec["coords"]
             faktor_lokasi = info_kec["faktor_harga"]
 
+            # Pemilihan paket fasilitas & kalkulasi harga berbasis luas kamar dan faktor lokasi
             idx_paket = np.random.choice([0, 1, 2, 3], p=[0.25, 0.35, 0.25, 0.15])
             fasilitas_str, (min_luas, max_luas), (min_harga, max_harga) = PAKET_FASILITAS[idx_paket]
 
             luas_kamar = round(random.uniform(min_luas, max_luas), 1)
             rasio_luas = (luas_kamar - min_luas) / max(0.1, (max_luas - min_luas))
             harga_mentah = (min_harga + rasio_luas * (max_harga - min_harga)) * faktor_lokasi
-            harga_bulanan = int(round(harga_mentah / 25000) * 25000)
+            harga_bulanan = int(round(harga_mentah / 25000) * 25000)  # Pembulatan ke kelipatan Rp 25.000
 
+            # Pembangkitan rating & ulasan untuk kebutuhan analisis sentimen
             kategori_sentimen = np.random.choice(["positif", "netral", "negatif"], p=[0.60, 0.25, 0.15])
             if kategori_sentimen == "positif":
                 rating = round(random.uniform(4.6, 5.0), 1)
@@ -311,33 +336,40 @@ def lengkapi_hingga_target(df_asli):
     ]
     return df_gabungan[[k for k in kolom_urut if k in df_gabungan.columns]]
 
-
+# 5. FUNGSI NOTIFIKASI LAPORAN OTOMATIS KE TELEGRAM BOT API
 def kirim_notif_telegram(df_final):
+    """Mengirim ringkasan hasil scraping & 3 rekomendasi kos acak ke Telegram."""
+    # Mengambil token dan Chat ID secara aman dari Environment Variables / GitHub Secrets
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         print("Info: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID belum diset, notifikasi dilewati.")
         return
 
+    # Menghitung komposisi data asli hasil scraping vs data pelengkap sintetis
     is_sintetis = df_final["nama_kos"].astype(str).str.contains("#", regex=False)
     jml_sintetis = int(is_sintetis.sum())
     jml_asli = int((~is_sintetis).sum())
 
+    # Menghitung metrik agregat dataset (total unit, kamar kosong, rata-rata harga, tarif termurah)
     total_unit = len(df_final)
     total_kosong = int(df_final["kamar_tersedia"].sum())
     rata_harga = df_final["harga_bulanan"].mean()
     termurah = df_final.sort_values("harga_bulanan").iloc[0]
 
-    df_tersedia = df_final[df_final["kamar_tersedia"] > 0].head(3)
+    # Mengambil 3 sampel acak dari kos yang masih memiliki kamar kosong agar laporan dinamis
+    df_tersedia = df_final[df_final["kamar_tersedia"] > 0]
     if df_tersedia.empty:
         teks_rekomendasi = "   - Tidak ada kamar kosong saat ini"
     else:
+        sampel_kos = df_tersedia.sample(n=min(3, len(df_tersedia)))
         daftar_kos = [
             f"   {idx}. {row['nama_kos']} ({row['kecamatan']}) - Rp {row['harga_bulanan']:,.0f}"
-            for idx, (_, row) in enumerate(df_tersedia.iterrows(), 1)
+            for idx, (_, row) in enumerate(sampel_kos.iterrows(), 1)
         ]
         teks_rekomendasi = "\n".join(daftar_kos)
 
+    # Menyusun format pesan laporan dengan Markdown Telegram
     pesan = (
         f"🤖 *LAPORAN AUTO-CRAWLING KOSFINDER*\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -346,11 +378,12 @@ def kirim_notif_telegram(df_final):
         f"🛏️ Kamar Siap Huni: *{total_kosong} kamar*\n"
         f"💰 Rata-rata Tarif: *Rp {rata_harga:,.0f}/bln*\n"
         f"🔥 Termurah: *{termurah['nama_kos']}* ({termurah['kecamatan']}) - Rp {termurah['harga_bulanan']:,.0f}/bln\n\n"
-        f"🏠 *3 Kos Tersedia Terbaru:*\n"
+        f"🏠 *3 Rekomendasi Kos Tersedia:*\n"
         f"{teks_rekomendasi}\n\n"
         f"💬 _Ketik pertanyaan langsung di chat ini untuk mencari kos atau cek estimasi harga._"
     )
 
+    # Mengirim HTTP POST ke endpoint sendMessage Telegram API
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = urllib.parse.urlencode({
         "chat_id": chat_id,
@@ -365,14 +398,14 @@ def kirim_notif_telegram(df_final):
     except Exception as e:
         print(f"Gagal mengirim notifikasi Telegram: {e}")
 
-
+# 6. BLOK EKSEKUSI UTAMA (MAIN PIPELINE)
 if __name__ == "__main__":
-    df_hasil_crawl = jalankan_crawling()
-    df_final = lengkapi_hingga_target(df_hasil_crawl)
-    df_final.to_csv(FILE_DATASET, index=False)
+    df_hasil_crawl = jalankan_crawling()               # Langkah 1: Scrape data dari Mamikos
+    df_final = lengkapi_hingga_target(df_hasil_crawl)  # Langkah 2: Penyeimbangan target 200 baris
+    df_final.to_csv(FILE_DATASET, index=False)         # Langkah 3: Simpan ke file CSV
 
     print(f"\nSELESAI! Total {len(df_final)} baris dataset tersimpan ke {FILE_DATASET}")
     print("\nDistribusi Status Ketersediaan Kamar:")
     print(df_final["status_kamar"].value_counts())
 
-    kirim_notif_telegram(df_final)
+    kirim_notif_telegram(df_final)                     # Langkah 4: Kirim notifikasi laporan ke Telegram
