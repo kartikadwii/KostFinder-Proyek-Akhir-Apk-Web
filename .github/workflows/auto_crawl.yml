@@ -2,7 +2,7 @@
 
 on:
   schedule:
-    - cron: '0 17 * * *'
+    - cron: '15 0 * * *' # Jalan otomatis setiap pukul 07:15 WIB (00:15 UTC)
   workflow_dispatch:
 
 permissions:
@@ -23,11 +23,14 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy scikit-learn joblib playwright playwright-stealth
+          pip install -r requirements.txt
           playwright install chromium
           playwright install-deps chromium
 
-      - name: Run crawler & retrain ML models
+      - name: Run crawler, alert Telegram & retrain ML models
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python crawl_jogja.py
           python train_models.py
@@ -36,11 +39,5 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add dataset_kos_yogyakarta.csv models/
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: auto-update dataset and ML models [skip ci]" && git push)
-
-      - name: Jalankan Crawling Dataset Yogyakarta
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python crawl_jogja.py
+          git add dataset_kos_yogyakarta.csv riwayat_perubahan_kos.csv models/
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: auto-update dataset, log perubahan, dan model ML [skip ci]" && git push)
